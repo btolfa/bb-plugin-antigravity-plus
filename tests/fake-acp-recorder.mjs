@@ -51,6 +51,9 @@ createInterface({ input: process.stdin }).on('line', line => {
         ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
         : {}),
     },
+    ...(process.env.AGY_TEST_AGENT_VERSION
+      ? { agentInfo: { name: 'agy', version: process.env.AGY_TEST_AGENT_VERSION } }
+      : {}),
     ...(process.env.AGY_TEST_BOOTSTRAP_RECORD
       ? { authMethods: ['oauth-personal', 'oauth-business', 'gemini-api-key', 'agent-platform'].map(id => ({ id, name: id })) }
       : {}),
@@ -139,6 +142,28 @@ createInterface({ input: process.stdin }).on('line', line => {
     return;
   }
   if (m.method === 'session/prompt') {
+    // agy 1.6.4: a second prompt joins the running turn and the prompt it supersedes answers at once.
+    // 'reject' is refused, 'finish' ends the turn, 'exit' ends the process, anything else runs a command until superseded.
+    if (process.env.AGY_TEST_STEER_PROMPTS === '1') {
+      const text = m.params.prompt.map(block => block.text ?? '').join('\n');
+      const usage = { inputTokens: 100, outputTokens: 10, cachedReadTokens: 1000, totalTokens: 1110 };
+      const update = body => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: body } });
+      if (text.includes('reject') && pendingSteerPromptId !== null) {
+        send({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'executor has not processed the previous input yet' } });
+        return;
+      }
+      if (pendingSteerPromptId !== null) send({ jsonrpc: '2.0', id: pendingSteerPromptId, result: { stopReason: 'end_turn', usage } });
+      if (pendingSteerPromptId === null && process.env.AGY_TEST_STEER_NO_TOOL !== '1') update({ sessionUpdate: 'tool_call', toolCallId: 'call_1', name: 'run_command', kind: 'execute', status: 'in_progress', title: 'sleep 20', rawInput: { CommandLine: 'sleep 20' } });
+      pendingSteerPromptId = m.id;
+      if (text.includes('exit')) setTimeout(() => process.exit(3), 50);
+      if (text.includes('finish')) {
+        pendingSteerPromptId = null;
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'call_1', name: 'run_command', status: 'completed' });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `done: ${text}` } });
+        send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage } });
+      }
+      return;
+    }
     if (process.env.AGY_TEST_STEER_STREAM === '1') {
       if (++prompts === 1) {
         pendingSteerPromptId = m.id;

@@ -15,6 +15,7 @@ import {
   AgyAcpProxy,
   advertiseDelete,
   advertiseFork,
+  advertiseSteering,
   createInstructionStore,
   createProxyLineHandlers,
   createSessionInstructionsCoordinator,
@@ -3854,4 +3855,246 @@ test('instruction writers enforce the 4 MiB serialized UTF-8 byte cap for both p
     params: { threadId: 'thr_non_guarded', options: { envVars: { BB_THREAD_ID: 'thr_non_guarded' }, instructions: 'b'.repeat(MAX_BYTES), providerOptions: { acpLaunchSpec: wrappedSpec } } },
   }, dir), undefined);
   assert.equal(existsSync(join(dir, 'pending', 'thr_non_guarded.json')), false, 'oversized non-guarded thread/resume must clear any stale pending file');
+});
+
+const promptLine = (id, text = 'work') => line({ id, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text }] } });
+const steerLine = (id, text) => line({
+  id, method: '_session/steering',
+  params: { sessionId: 's1', prompt: [{ type: 'text', text }], _meta: { steering: { idleBehavior: 'promptRequired' } } },
+});
+
+function steerHarness(initializeResult = { agentInfo: { version: '1.6.4' } }) {
+  const h = harness();
+  h.proxy.fromClient(line({ id: 0, method: 'initialize', params: {} }));
+  h.proxy.fromAgent(line({ id: 0, result: initializeResult }));
+  const initialized = h.toClient.at(-1).result;
+  openSession(h);
+  /** Sends a steer and returns the id of the prompt agy received for it. */
+  const steer = (id, text) => {
+    h.proxy.fromClient(steerLine(id, text));
+    return h.toAgent.at(-1).id;
+  };
+  const answers = id => h.toClient.filter(m => m.id === id);
+  return { ...h, initialized, steer, answers };
+}
+
+test('advertises steering for agy 1.5.0+ and leaves an agy with its own steering alone', () => {
+  assert.deepEqual(steerHarness().initialized._meta, { steering: { supported: true } });
+  const withMeta = advertiseSteering({ result: { agentInfo: { version: '1.5.0' }, _meta: { other: 1 } } });
+  assert.deepEqual(withMeta.result._meta, { other: 1, steering: { supported: true } });
+
+  for (const result of [
+    { agentInfo: { version: '1.4.9' } },
+    { agentInfo: { name: 'agy' } },
+    {},
+    { agentInfo: { version: '1.7.0' }, _meta: { steering: { supported: true, native: 1 } } },
+    { agentInfo: { version: '1.7.0' }, _meta: { steering: { supported: false } } },
+  ]) {
+    const h = steerHarness(result);
+    assert.deepEqual(h.initialized, result);
+    h.proxy.fromClient(promptLine(5));
+    h.proxy.fromClient(steerLine(6, 'also this'));
+    assert.deepEqual(h.toAgent.at(-1), JSON.parse(steerLine(6, 'also this')), 'steering traffic passes through');
+    h.proxy.fromAgent(line({ id: 6, result: { outcome: 'injected' } }));
+    assert.deepEqual(h.answers(6).map(m => m.result), [{ outcome: 'injected' }]);
+    h.proxy.fromAgent(line({ id: 5, result: { stopReason: 'end_turn' } }));
+    assert.equal(h.answers(5).length, 1);
+  }
+});
+
+test('holds the superseded prompt until the last steer ends and adds up the usage', () => {
+  const h = steerHarness();
+  h.proxy.fromClient(promptLine(5));
+  const second = h.steer(6, 'second');
+  assert.deepEqual(h.toAgent.at(-1).params, { sessionId: 's1', prompt: [{ type: 'text', text: 'second' }] });
+  assert.deepEqual(h.answers(6), [], 'the steer is not acknowledged before agy takes it');
+  h.proxy.fromAgent(line({ id: 5, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 1, totalTokens: 11 } } }));
+  assert.deepEqual(h.answers(6).map(m => m.result), [{ outcome: 'injected' }]);
+  const third = h.steer(7, 'third');
+  h.proxy.fromAgent(line({ id: second, result: { stopReason: 'end_turn' } }));
+  assert.deepEqual(h.answers(7).map(m => m.result), [{ outcome: 'injected' }]);
+  assert.deepEqual(h.answers(5), []);
+  h.proxy.fromAgent(line({ id: third, result: { stopReason: 'max_tokens', usage: { inputTokens: 20, outputTokens: 2, cachedReadTokens: 5, totalTokens: 27 } } }));
+  assert.deepEqual(h.answers(5).map(m => m.result), [
+    { stopReason: 'max_tokens', usage: { inputTokens: 30, outputTokens: 3, cachedReadTokens: 5, totalTokens: 38 } },
+  ]);
+  assert.equal(h.toClient.some(m => m.id === second || m.id === third), false);
+
+  h.toAgent.length = 0;
+  h.proxy.fromClient(steerLine(8, 'too late'));
+  assert.deepEqual(h.answers(8).map(m => m.result), [{ outcome: 'promptRequired' }]);
+  assert.deepEqual(h.toAgent, []);
+});
+
+test('a rejected steer is refused and leaves the running prompt as it was', () => {
+  const h = steerHarness();
+  h.proxy.fromClient(promptLine(5));
+  const rejected = h.steer(6, 'no');
+  h.proxy.fromAgent(line({ id: rejected, error: { code: -32603, message: 'waiting for a permission' } }));
+  assert.deepEqual(h.answers(6).map(m => m.result), [{ outcome: 'refused' }]);
+  assert.deepEqual(h.answers(5), []);
+  h.proxy.fromAgent(line({ id: 5, error: { code: -32603, message: 'executor has not processed the previous input yet' } }));
+  assert.equal(h.answers(5)[0].error.data.reason, 'session_busy', 'the client prompt is an ordinary one again');
+
+  h.proxy.fromClient(promptLine(9));
+  const taken = h.steer(10, 'yes');
+  h.proxy.fromAgent(line({ id: 9, result: { stopReason: 'end_turn' } }));
+  const alsoRejected = h.steer(11, 'no');
+  h.proxy.fromAgent(line({ id: alsoRejected, error: { code: -32603, message: 'no' } }));
+  assert.deepEqual(h.answers(11).map(m => m.result), [{ outcome: 'refused' }]);
+  assert.deepEqual(h.answers(9), [], 'the accepted steer still owns the turn');
+  h.proxy.fromAgent(line({ id: taken, result: { stopReason: 'end_turn' } }));
+  assert.deepEqual(h.answers(9).map(m => m.result), [{ stopReason: 'end_turn' }]);
+});
+
+test('an accepted steer that fails ends the turn with its error and never retries the first message', () => {
+  for (const laterSteer of [false, true]) {
+    const h = steerHarness();
+    h.proxy.fromClient(promptLine(5));
+    const steer = h.steer(6, 'lost');
+    h.proxy.fromAgent(line({ id: 5, result: { stopReason: 'end_turn' } }));
+    const later = laterSteer ? h.steer(7, 'later') : undefined;
+    const error = { code: -32603, message: 'executor has not processed the previous input yet' };
+    h.proxy.fromAgent(line({ id: steer, error }));
+    if (later) h.proxy.fromAgent(line({ id: later, result: { stopReason: 'end_turn' } }));
+    assert.deepEqual(h.answers(5), [{ jsonrpc: '2.0', id: 5, error }]);
+    assert.deepEqual(h.answers(6).map(m => m.result), [{ outcome: 'injected' }]);
+  }
+});
+
+test('a steer that ends before the prompt it joined is answered once', () => {
+  const h = steerHarness();
+  h.proxy.fromClient(promptLine(5));
+  const steer = h.steer(6, 'quick');
+  h.proxy.fromAgent(line({ id: steer, result: { stopReason: 'end_turn' } }));
+  assert.deepEqual(h.answers(5), []);
+  h.proxy.fromAgent(line({ id: 5, result: { stopReason: 'end_turn' } }));
+  assert.equal(h.answers(5).length, 1);
+  assert.deepEqual(h.answers(6).map(m => m.result), [{ outcome: 'injected' }]);
+});
+
+test('refuses steers during /compact and after a cancel, and cancels a steered turn', () => {
+  const compacting = steerHarness();
+  compacting.proxy.fromClient(promptLine(5, '/compact'));
+  compacting.toAgent.length = 0;
+  compacting.proxy.fromClient(steerLine(6, 'hi'));
+  assert.deepEqual(compacting.answers(6).map(m => m.result), [{ outcome: 'refused' }]);
+  assert.deepEqual(compacting.toAgent, []);
+
+  const h = steerHarness();
+  h.proxy.fromClient(promptLine(5));
+  const steer = h.steer(6, 'more');
+  h.proxy.fromAgent(line({ id: 5, result: { stopReason: 'end_turn' } }));
+  h.proxy.fromClient(line({ method: 'session/cancel', params: { sessionId: 's1' } }));
+  assert.equal(h.toAgent.at(-1).method, 'session/cancel', 'a running steer does not hold back the cancel');
+  h.proxy.fromClient(steerLine(7, 'after stop'));
+  assert.deepEqual(h.answers(7).map(m => m.result), [{ outcome: 'refused' }]);
+  h.proxy.fromAgent(line({ id: steer, result: { stopReason: 'cancelled' } }));
+  assert.deepEqual(h.answers(5).map(m => m.result), [{ stopReason: 'cancelled' }]);
+});
+
+test('a denied permission is followed up after the last steer, not after a superseded prompt', () => {
+  const h = steerHarness();
+  h.proxy.fromClient(promptLine(5));
+  h.proxy.fromAgent(permissionRequest(30, 'run_command'));
+  h.proxy.fromClient(line({ id: 30, result: { outcome: { outcome: 'selected', optionId: 'deny' } } }));
+  const steer = h.steer(6, 'more');
+  h.toAgent.length = 0;
+  const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+  h.proxy.fromAgent(line({ id: 5, result: { stopReason: 'end_turn', usage } }));
+  assert.deepEqual(h.toAgent, [], 'no follow-up while the steer runs');
+  h.proxy.fromAgent(line({ id: steer, result: { stopReason: 'end_turn', usage } }));
+  const followUp = h.toAgent.at(-1);
+  assert.match(followUp.params.prompt[0].text, /was denied/);
+  h.proxy.fromClient(steerLine(7, 'during the follow-up'));
+  assert.equal(h.toAgent.at(-1), followUp, 'the steer waits for the follow-up');
+  h.proxy.fromAgent(line({ id: followUp.id, result: { stopReason: 'end_turn', usage } }));
+  assert.deepEqual(h.answers(5).map(m => m.result), [
+    { stopReason: 'end_turn', usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 } },
+  ]);
+  assert.deepEqual(h.answers(7).map(m => m.result), [{ outcome: 'promptRequired' }]);
+});
+
+test('real host bridge steers a running turn', { skip: process.platform === 'win32' }, async t => {
+  const input = text => [{ type: 'text', text }];
+  async function steerTurn(t, { steers, stop }, check) {
+    const { root, env } = setupFakeAgy(t, fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url)));
+    const record = join(root, 'record');
+    await withHost({
+      ...env, RECORD_FILE: record, AGY_TEST_STEER_PROMPTS: '1', AGY_TEST_AGENT_VERSION: '1.6.4',
+    }, async ({ call, messages, waitFor }) => {
+      const params = sessionParams(root);
+      const providerThreadId = (await call('thread/start', params)).result.providerThreadId;
+      const base = { ...params, providerThreadId };
+      const deltas = () => messages.flatMap(m => m.params?.deltas ?? []);
+      await call('turn/start', { ...base, clientRequestId: 'creq_56789abcde', input: input('go') });
+      await waitFor(() => deltas().some(d => d.kind === 'item.open'));
+      for (const [index, text] of steers.entries()) {
+        const clientRequestId = `creq_6789abcde${index + 2}`;
+        assert.ok((await call('turn/steer', { ...base, expectedTurnId: 'turn-1', clientRequestId, input: input(text) })).result);
+        if (index < steers.length - 1) await waitFor(() => deltas().some(d => d.clientRequestId === clientRequestId));
+      }
+      if (stop) {
+        await waitFor(() => deltas().some(d => d.clientRequestId === 'creq_6789abcde2'));
+        await call('thread/stop', { threadId: params.threadId, providerThreadId, intent: 'interrupt', activeTurnId: 'turn-1' });
+      }
+      await waitFor(() => deltas().some(d => d.kind === 'turn.boundary' || d.kind === 'provider.error'));
+      const received = readFileSync(record, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+        .filter(m => ['session/prompt', 'session/cancel', '_session/steering'].includes(m.method));
+      check({ deltas: deltas(), methods: received.map(m => m.method) });
+    });
+  }
+  const reply = deltas => deltas.filter(d => d.kind === 'item.textDelta' && d.channel === 'agentMessage').map(d => d.text).join('');
+
+  await t.test('two steers join the tool call without a cancel and report the whole usage', t =>
+    steerTurn(t, { steers: ['one more thing', 'finish'] }, ({ deltas, methods }) => {
+      assert.deepEqual(methods, ['session/prompt', 'session/prompt', 'session/prompt']);
+      assert.equal(reply(deltas), 'done: finish');
+      assert.equal(deltas.filter(d => d.kind === 'input.accepted').length, 3);
+      assert.deepEqual(deltas.filter(d => d.kind === 'turn.boundary').map(d => d.status), ['completed']);
+      const usage = deltas.filter(d => d.kind === 'usage' && d.last?.totalTokens);
+      assert.deepEqual(usage.map(d => [d.last.totalTokens, d.last.inputTokens, d.last.cachedInputTokens]), [[3330, 300, 3000]]);
+    }));
+
+  await t.test('stop after a steer interrupts the turn', t =>
+    steerTurn(t, { steers: ['one more thing'], stop: true }, ({ deltas }) => {
+      assert.deepEqual(deltas.filter(d => d.kind === 'turn.boundary').map(d => d.status), ['interrupted']);
+    }));
+
+  await t.test('agy exiting during a steered turn fails the turn', t =>
+    steerTurn(t, { steers: ['exit'] }, ({ deltas }) => {
+      assert.match(deltas.find(d => d.kind === 'provider.error').detail, /exited unexpectedly \(code 3\)/);
+    }));
+
+  await t.test('agy before 1.5.0 keeps waiting for the tool call', async t => {
+    const { root, env } = setupFakeAgy(t, fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url)));
+    const record = join(root, 'record');
+    await withHost({ ...env, RECORD_FILE: record, AGY_TEST_STEER_STREAM: '1', AGY_TEST_AGENT_VERSION: '1.4.9' }, async ({ call, messages, waitFor }) => {
+      const params = sessionParams(root);
+      const base = { ...params, providerThreadId: (await call('thread/start', params)).result.providerThreadId };
+      await call('turn/start', { ...base, clientRequestId: 'creq_56789abcde', input: input('go') });
+      await call('turn/steer', { ...base, expectedTurnId: 'turn-1', clientRequestId: 'creq_6789abcde2', input: input('more') });
+      await waitFor(m => m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+      assert.match(readFileSync(record, 'utf8'), /"session\/cancel"/);
+    });
+  });
+});
+
+test('real host bridge falls back to cancel and resend when agy rejects a steer', { skip: process.platform === 'win32' }, async t => {
+  const { root, env } = setupFakeAgy(t, fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url)));
+  const record = join(root, 'record');
+  await withHost({
+    ...env, RECORD_FILE: record, AGY_TEST_STEER_PROMPTS: '1', AGY_TEST_STEER_NO_TOOL: '1', AGY_TEST_AGENT_VERSION: '1.6.4',
+  }, async ({ call, waitFor }) => {
+    const params = sessionParams(root);
+    const base = { ...params, providerThreadId: (await call('thread/start', params)).result.providerThreadId };
+    await call('turn/start', { ...base, clientRequestId: 'creq_56789abcde', input: [{ type: 'text', text: 'go' }] });
+    await call('turn/steer', {
+      ...base, expectedTurnId: 'turn-1', clientRequestId: 'creq_6789abcde2', input: [{ type: 'text', text: 'reject, then finish' }],
+    });
+    await waitFor(m => m.params?.deltas?.some(d => d.kind === 'item.textDelta' && d.text === 'done: reject, then finish'));
+    await waitFor(m => m.params?.deltas?.some(d => d.kind === 'turn.boundary' && d.status === 'completed'));
+    const methods = readFileSync(record, 'utf8').trim().split('\n').map(l => JSON.parse(l).method);
+    assert.deepEqual(methods.slice(-4), ['session/prompt', 'session/prompt', 'session/cancel', 'session/prompt']);
+  });
 });

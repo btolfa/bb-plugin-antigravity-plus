@@ -41,6 +41,12 @@
  * names and requests without an allow-once option still go to BB unchanged.
  * Remove this once bb's ACP bridge also approves lazy `call_mcp_tool` requests for bb-bridge.
  *
+ * Seventh behaviour: mid-turn steering. agy 1.5.0+ takes a second session/prompt into the running
+ * turn and answers the superseded prompt at once, but does not advertise steering, so bb would
+ * cancel the turn and prompt again. The proxy advertises `_meta.steering`, sends each
+ * `_session/steering` message as its own session/prompt, and answers the client's prompt once,
+ * when the last of them ends. An agy that advertises steering itself is left alone.
+ *
  * Design notes:
  * - The host artifact doubles as the proxy executable: host.ts rewrites the agy launch
  *   spec to `node <host.mjs> --agy-acp-proxy <agy> acp ...` on the agent host, so nothing
@@ -49,7 +55,8 @@
  * - Proxy-originated requests use string ids with a reserved prefix; the bridge uses its
  *   own ids, so responses are routed without collisions.
  * - While a proxy-originated request is in flight, client messages are queued, so the
- *   prompt and anything after it (cancel, config changes) keep their order.
+ *   prompt and anything after it (cancel, config changes) keep their order. Steers are the
+ *   exception: they run as long as the turn, which the client must still be able to cancel.
  * - Instructions are persisted per agy session id so they survive bridge and bb restarts.
  * - Every failure falls back to the bridge's own behaviour (the original prompt).
  * - Always on; `BB_AGY_ACP_PROXY=0` (e.g. via `bb machine env`) is the troubleshooting off switch.
@@ -695,7 +702,9 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       if (method === "turn/steer") {
         // Pin steering to the active turn's env state so auth reload, binary upgrade, or recovery never interrupts a live turn.
         const live = liveThreads.get(threadId);
-        if (live) syncSteerAuthEnv(envVars, live);
+        if (live && envVars) syncSteerAuthEnv(envVars, live);
+        // turn/start got these envVars; the SDK steers natively only when the options match the running prompt's.
+        else if (live) writeHostWorkerEnv(record, live.hostAuthState, live.workerState, !live.callerHadEnvVars);
         return undefined;
       }
 
@@ -829,7 +838,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
     },
   };
 }
-/** `agy acp` first shipped in 1.5.0. */
+/** `agy acp` first shipped in 1.5.0, and so did steering by a second session/prompt. */
 export const MIN_AGY_ACP_VERSION = [1, 5, 0] as const;
 const STDERR_HOLD_MS = 5_000;
 
@@ -958,6 +967,34 @@ const isResponse = (m: Json) => m.method === undefined && m.id !== undefined && 
 interface SessionContext { cwd: unknown; mcpServers: unknown }
 interface NewSessionContext { params: Json; projectId?: string; instructions?: string; isFork?: boolean }
 
+type SteeringOutcome = "injected" | "promptRequired" | "refused";
+/** `answer` replies to the `_session/steering` request; the client's own prompt has none. */
+interface RunningPrompt { answer?(outcome: SteeringOutcome): void }
+interface SteeredPrompt {
+  clientId: unknown;
+  /** Prompts agy has not answered yet, oldest first. */
+  running: RunningPrompt[];
+  /** What the client's prompt will be answered with so far. */
+  reply?: Json;
+}
+
+/**
+ * Joins the replies of two prompts that ran as one client turn. agy reports usage per prompt, so it
+ * is summed. The first error wins: that prompt's message did not run, even if a later one did.
+ */
+function combineReplies(earlier: Json | undefined, later: Json): Json {
+  if (!earlier) return later;
+  if (earlier.error) return earlier;
+  const before = earlier.result?.usage;
+  if (later.error || !isPlainObject(before)) return later;
+  const usage: Json = { ...before, ...later.result?.usage };
+  for (const [key, value] of Object.entries(before)) {
+    const added = later.result?.usage?.[key];
+    if (typeof value === "number" && typeof added === "number") usage[key] = value + added;
+  }
+  return { ...later, result: { ...later.result, usage } };
+}
+
 function rejectOptionIds(options: unknown): Set<string> {
   const ids = new Set<string>();
   if (!Array.isArray(options)) return ids;
@@ -1004,6 +1041,8 @@ export class AgyAcpProxy {
   private projectFailedMessage: string | undefined;
   private readonly compactions = new Map<unknown, { sessionId: string; text: string; modelActed: boolean }>();
   private readonly promptRequests = new Map<unknown, string | undefined>();
+  private proxySteering = false;
+  private readonly steeredPrompts = new Map<string, SteeredPrompt>();
   private readonly internal = new Map<string, (response: Json) => void>();
   private readonly permissionRequests = new Map<unknown, { sessionId: string; rejectOptionIds: Set<string> }>();
   private readonly deniedSessions = new Set<string>();
@@ -1045,7 +1084,7 @@ export class AgyAcpProxy {
       const params: Json = message.params && typeof message.params === "object" ? message.params : {};
       switch (message.method) {
         case "initialize":
-          if (this.options.fork || this.options.deleteEphemeralSession) this.initializeRequests.add(message.id);
+          this.initializeRequests.add(message.id);
           break;
         case "session/new":
           if (this.requireRestore || this.projectFailedMessage !== undefined) {
@@ -1138,6 +1177,9 @@ export class AgyAcpProxy {
           if (this.liftInstructions(message, params, line)) return;
           break;
         }
+        case "_session/steering":
+          if (this.proxySteering) return this.steerPrompt(message, params);
+          break;
       }
     }
     this.options.toAgent(line);
@@ -1196,6 +1238,10 @@ export class AgyAcpProxy {
         return callback(message);
       }
       const promptSessionId = this.promptRequests.get(message.id);
+      const steered = promptSessionId ? this.steeredPrompts.get(promptSessionId) : undefined;
+      if (promptSessionId && steered && steered.clientId === message.id) {
+        return this.settleSteeredPrompt(promptSessionId, steered, steered.running[0], message);
+      }
       const isPromptResponse = this.promptRequests.delete(message.id);
       const compaction = this.compactions.get(message.id);
       if (compaction) {
@@ -1232,10 +1278,7 @@ export class AgyAcpProxy {
           },
         }));
       }
-      if (isPromptResponse && !compaction && promptSessionId && this.continueAfterDenial(message, promptSessionId)) return;
-      if (isPromptResponse && !compaction && !message.error && promptSessionId && this.activeSwarmSessions.has(promptSessionId)) {
-        this.flushSwarmCompletions(promptSessionId, true);
-      }
+      if (isPromptResponse && !compaction && promptSessionId && this.continueTurn(message, promptSessionId)) return;
       if (this.restoreRequests.delete(message.id) && message.error) {
         this.restoreFailedMessage =
           typeof message.error.message === "string" && message.error.message.trim().length > 0
@@ -1249,6 +1292,9 @@ export class AgyAcpProxy {
         let out = message;
         if (this.options.fork && !this.nativeFork) out = advertiseFork(out);
         if (this.options.deleteEphemeralSession && !this.nativeDelete) out = advertiseDelete(out);
+        const steerable = advertiseSteering(out);
+        this.proxySteering = steerable !== out;
+        out = steerable;
         return this.options.toClient(out === message ? line : JSON.stringify(out));
       }
       const context = this.newSessionRequests.get(message.id);
@@ -1488,6 +1534,50 @@ export class AgyAcpProxy {
     }
   }
 
+  /** Sends a steer into the running turn. `refused` makes bb cancel the turn and prompt again. */
+  private steerPrompt(message: Json, params: Json): void {
+    const answer = (outcome: SteeringOutcome) => this.options.toClient(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { outcome } }));
+    const { sessionId, prompt } = params;
+    const active = [...this.promptRequests].find(([, activeSessionId]) => activeSessionId === sessionId);
+    if (typeof sessionId !== "string" || !active) return answer("promptRequired");
+    if (this.hasActiveCompaction(sessionId) || this.cancelledSessions.has(sessionId)) return answer("refused");
+    const turn: SteeredPrompt = this.steeredPrompts.get(sessionId) ?? { clientId: active[0], running: [{}] };
+    const steer: RunningPrompt = { answer };
+    this.request("session/prompt", { sessionId, prompt }, reply => this.settleSteeredPrompt(sessionId, turn, steer, reply), { block: "none" });
+    turn.running.push(steer);
+    this.steeredPrompts.set(sessionId, turn);
+  }
+
+  /**
+   * agy answers a superseded prompt when it takes the next one, so the oldest running prompt's reply
+   * means the steer after it was taken, and an error while an older prompt runs means it was rejected.
+   */
+  private settleSteeredPrompt(sessionId: string, turn: SteeredPrompt, prompt: RunningPrompt, reply: Json): void {
+    const superseded = turn.running[0] === prompt;
+    turn.running.splice(turn.running.indexOf(prompt), 1);
+    if (reply.error && !superseded) {
+      this.options.log?.(`agy rejected a steer: ${JSON.stringify(reply.error)}`);
+      // Back to an ordinary prompt when only the client's own is left.
+      if (turn.running.length === 1 && !turn.reply) this.steeredPrompts.delete(sessionId);
+      return prompt.answer?.("refused");
+    }
+    turn.reply = combineReplies(turn.reply, reply);
+    (superseded ? turn.running[0] : prompt)?.answer?.("injected");
+    if (turn.running.length > 0) return;
+    this.steeredPrompts.delete(sessionId);
+    this.promptRequests.delete(turn.clientId);
+    // No session_busy mapping here: bb would retry the original message, which already ran.
+    const response = { ...turn.reply, id: turn.clientId };
+    if (!this.continueTurn(response, sessionId)) this.options.toClient(JSON.stringify(response));
+  }
+
+  /** Runs what follows a finished prompt; true when a denial follow-up will answer it instead. */
+  private continueTurn(response: Json, sessionId: string): boolean {
+    if (this.continueAfterDenial(response, sessionId)) return true;
+    if (!response.error && this.activeSwarmSessions.has(sessionId)) this.flushSwarmCompletions(sessionId, true);
+    return false;
+  }
+
   /**
    * agy ends the turn without a reply once a permission request is denied. Prompt it once more so
    * the turn ends with the agent explaining what it needed, then answer the original prompt.
@@ -1500,7 +1590,7 @@ export class AgyAcpProxy {
       { sessionId, prompt: [{ type: "text", text: DENIED_PERMISSION_FOLLOW_UP }] },
       followUp => {
         this.deniedSessions.delete(sessionId);
-        this.options.toClient(JSON.stringify(followUp.error ? response : { ...followUp, id: response.id }));
+        this.options.toClient(JSON.stringify(followUp.error ? response : { ...combineReplies(response, followUp), id: response.id }));
       },
       { block: "requests-only" },
     );
@@ -1666,18 +1756,19 @@ export class AgyAcpProxy {
     method: string,
     params: Json,
     onResponse: (response: Json) => void,
-    options?: { block?: "all" | "requests-only" },
+    options?: { block?: "all" | "requests-only" | "none" },
   ): void {
     const id = `${INTERNAL_ID_PREFIX}${++this.seq}`;
-    const requestsOnly = options?.block === "requests-only";
-    if (requestsOnly) this.followUpBlocked++;
-    else this.blocked++;
+    const block = (change: 1 | -1) => {
+      if (options?.block === "requests-only") this.followUpBlocked += change;
+      else if (options?.block !== "none") this.blocked += change;
+    };
+    block(1);
     this.internal.set(id, response => {
       try {
         onResponse(response);
       } finally {
-        if (requestsOnly) this.followUpBlocked = Math.max(0, this.followUpBlocked - 1);
-        else this.blocked = Math.max(0, this.blocked - 1);
+        block(-1);
         this.drain();
       }
     });
@@ -1685,8 +1776,7 @@ export class AgyAcpProxy {
       this.options.toAgent(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
     } catch (error) {
       this.internal.delete(id);
-      if (requestsOnly) this.followUpBlocked = Math.max(0, this.followUpBlocked - 1);
-      else this.blocked = Math.max(0, this.blocked - 1);
+      block(-1);
       throw error;
     }
   }
@@ -1737,6 +1827,14 @@ export function advertiseDelete(response: Json): Json {
   if (capabilities.sessionCapabilities?.delete !== undefined) return response;
   const session = { ...(capabilities.sessionCapabilities ?? {}), delete: {} };
   return { ...response, result: { ...result, agentCapabilities: { ...capabilities, sessionCapabilities: session } } };
+}
+
+/** Adds `_session/steering` support to an initialize result unless agy reports its own or is too old for it. */
+export function advertiseSteering(response: Json): Json {
+  const { result } = response;
+  const version = parseAgyVersion(String(result.agentInfo?.version));
+  if (!version || isAgyVersionTooOld(version) || result._meta?.steering !== undefined) return response;
+  return { ...response, result: { ...result, _meta: { ...result._meta, steering: { supported: true } } } };
 }
 
 function parse(line: string): Json | undefined {
@@ -1838,6 +1936,7 @@ export function repointBridgeMcpServers(
 const GUARDED_CLIENT_METHODS = new Set<string>([
   ...MCP_SESSION_METHODS,
   "session/prompt",
+  "_session/steering",
   "session/close",
   "session/delete",
 ]);

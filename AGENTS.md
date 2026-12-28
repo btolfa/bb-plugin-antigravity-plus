@@ -144,9 +144,12 @@ resumes, forks, changes accounts, or shuts down.
   `cleanupEphemeralDiscoverySession` in `agy-fork.ts` inline only when
   `session/close` succeeds (deferring failed closes and uncleaned sessions to
   child exit), and permanently disqualifies deletion on any prompt, resume,
-  load, fork, or second `session/new`), and denied-permission follow-up on the ACP
-  wire. Route proxy-originated requests through `request()` and session
-  teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
+  load, fork, or second `session/new`), denied-permission follow-up, and mid-turn
+  steering (advertising `_meta.steering` for `agy 1.5.0+` unless `agy` reports its own,
+  sending each `_session/steering` message as a `session/prompt`, and keeping the
+  turn's state in `steeredPrompts` so the client's prompt is answered once, by the
+  last steer) on the ACP wire. Route proxy-originated requests through
+  `request()` and session teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
   and sessions to their local profile. `quota-limit.ts` classifies terminal
   quota, transient 5xx, structured 4xx/501, and executor errors (`failed to
   construct executor:` and `agent executor error:`) and notifies the coordinator
